@@ -51,6 +51,60 @@ def _with_viewer_url(other: Submission, *, for_reviewers: bool) -> Submission:
     return other
 
 
+def _speaker_answers_queryset(event, *, for_reviewers: bool):
+    answers = (
+        Answer.objects.filter(
+            question__event=event,
+            question__active=True,
+            question__target=TalkQuestionTarget.SPEAKER,
+        )
+        .select_related('question')
+        .prefetch_related('options')
+        .order_by('question__position')
+    )
+    if for_reviewers:
+        answers = answers.filter(question__is_visible_to_reviewers=True)
+    return answers
+
+
+def _build_submission_speaker(
+    event,
+    speaker: User,
+    profile: SpeakerProfile | None,
+    *,
+    answers: tuple[Answer, ...],
+    other_submissions: tuple[Submission, ...] = (),
+) -> SubmissionSpeaker:
+    active_profile = None if (profile and profile.removed_at) else profile
+    show_avatar_meta = bool(event.cfp.request_avatar and active_profile)
+    social_links = tuple(active_profile.social_links.all()) if event.cfp.request_social_links and active_profile else ()
+    return SubmissionSpeaker(
+        user=speaker,
+        profile=active_profile,
+        email=speaker.email,
+        name=profile.get_display_name() if profile else speaker.get_display_name(),
+        avatar_thumbnail_url=active_profile.preview_photo_url('default') if active_profile else '',
+        avatar_url=active_profile.get_photo_url() if active_profile else '',
+        avatar_source=active_profile.photo_source if show_avatar_meta else '',
+        avatar_license=active_profile.photo_license if show_avatar_meta else '',
+        answers=answers,
+        social_links=social_links,
+        other_submissions=other_submissions,
+    )
+
+
+def get_speaker_details(event, speaker: User, *, for_reviewers: bool) -> SubmissionSpeaker:
+    """Collect read-only speaker profile data for the standalone speaker detail view."""
+    with scope(event=event):
+        profile = (
+            SpeakerProfile.objects.filter(event=event, user=speaker)
+            .prefetch_related('availabilities', 'social_links')
+            .first()
+        )
+        answers = tuple(_speaker_answers_queryset(event, for_reviewers=for_reviewers).filter(person=speaker))
+        return _build_submission_speaker(event, speaker, profile, answers=answers)
+
+
 def get_submission_speakers(submission: Submission, *, for_reviewers: bool, user: User) -> list[SubmissionSpeaker]:
     """Collect the full speaker information for a proposal.
 
@@ -65,19 +119,9 @@ def get_submission_speakers(submission: Submission, *, for_reviewers: bool, user
     """
     event = submission.event
     with scope(event=event):
-        answers = (
-            Answer.objects.filter(
-                question__event=event,
-                question__active=True,
-                question__target=TalkQuestionTarget.SPEAKER,
-            )
-            .select_related('question')
-            .prefetch_related('options')
-            .order_by('question__position')
-        )
+        answers = _speaker_answers_queryset(event, for_reviewers=for_reviewers)
         other_submissions = Submission.objects.filter(event=event)
         if for_reviewers:
-            answers = answers.filter(question__is_visible_to_reviewers=True)
             other_submissions = limit_for_reviewers(other_submissions, event, user)
 
         speakers = submission.speakers.all().prefetch_related(
@@ -94,17 +138,11 @@ def get_submission_speakers(submission: Submission, *, for_reviewers: bool, user
         for speaker in speakers:
             profile = speaker.event_profile(event)
             result.append(
-                SubmissionSpeaker(
-                    user=speaker,
-                    profile=profile,
-                    email=speaker.email,
-                    name=profile.get_display_name(),
-                    avatar_thumbnail_url=profile.preview_photo_url('default'),
-                    avatar_url=profile.get_photo_url(),
-                    avatar_source=profile.photo_source,
-                    avatar_license=profile.photo_license,
+                _build_submission_speaker(
+                    event,
+                    speaker,
+                    profile,
                     answers=tuple(speaker._speaker_answers),
-                    social_links=tuple(profile.social_links.all()) if profile else (),
                     other_submissions=tuple(
                         _with_viewer_url(other, for_reviewers=for_reviewers)
                         for other in speaker._event_submissions

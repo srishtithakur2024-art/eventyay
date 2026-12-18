@@ -68,6 +68,7 @@ from eventyay.mail.context import get_mail_context
 from eventyay.orga.forms.importers import SpeakerImportProcessForm, csv_sample_values
 from eventyay.orga.forms.speaker import SpeakerVoucherSettingsForm
 from eventyay.orga.forms.submission import SubmissionForm
+from eventyay.orga.utils.speakers import SubmissionSpeaker, get_speaker_details, viewer_is_reviewer_only
 from eventyay.person.forms import (
     SpeakerFilterForm,
     SpeakerInformationForm,
@@ -82,7 +83,7 @@ from eventyay.talk_rules.submission import (
     speaker_profiles_for_user,
     submissions_for_user,
 )
-from eventyay.talk_rules.tracks import get_allowed_tracks
+from eventyay.talk_rules.tracks import apply_track_limit, get_allowed_tracks
 
 
 # The name a speaker profile shows: its event name, else the account name.
@@ -692,11 +693,65 @@ class SpeakerCreate(
         )
 
 
-class SpeakerDetail(SpeakerSessionMixin, SpeakerSocialLinksMixin, SpeakerViewMixin, ActionFromUrl, CreateOrUpdateView):
+class SpeakerContextMixin:
+    """Share proposal and mail context between speaker read-only and edit views."""
+
+    @context
+    @cached_property
+    def submissions(self, **kwargs):
+        qs = self.request.event.submissions.filter(speakers__in=[self.object])
+        if viewer_is_reviewer_only(self.request.user, self.request.event):
+            return limit_for_reviewers(qs, self.request.event, self.request.user)
+        if not is_admin_mode_active(self.request):
+            return apply_track_limit(qs, self.request.event, self.request.user)
+        return qs
+
+    @context
+    @cached_property
+    def accepted_submissions(self, **kwargs):
+        return self.submissions.filter(state__in=SubmissionStates.accepted_states)
+
+    @context
+    @cached_property
+    def mails(self):
+        if not (
+            is_admin_mode_active(self.request) or self.request.user.has_perm('base.list_queuedmail', self.request.event)
+        ):
+            return self.object.mails.none()
+        return self.object.mails.filter(sent__isnull=False, event=self.request.event).order_by('-sent')
+
+
+class SpeakerDetailView(SpeakerContextMixin, SpeakerViewMixin, DetailView):
+    """Read-only organizer view for a speaker profile."""
+
+    template_name = 'orga/speaker/detail.html'
+    model = User
+    http_method_names = ['get', 'head', 'options']
+    permission_required = 'base.orga_list_speakerprofile'
+
+    @context
+    @cached_property
+    def speaker_details(self) -> SubmissionSpeaker:
+        """Collect read-only speaker profile fields, links, and custom answers."""
+        return get_speaker_details(
+            self.request.event,
+            self.object,
+            for_reviewers=viewer_is_reviewer_only(self.request.user, self.request.event),
+        )
+
+
+class SpeakerDetail(
+    SpeakerContextMixin,
+    SpeakerSessionMixin,
+    SpeakerSocialLinksMixin,
+    SpeakerViewMixin,
+    ActionFromUrl,
+    CreateOrUpdateView,
+):
     template_name = 'orga/speaker/form.html'
     form_class = SpeakerProfileForm
     model = User
-    permission_required = 'base.orga_list_speakerprofile'
+    permission_required = 'base.update_speakerprofile'
     write_permission_required = 'base.update_speakerprofile'
 
     def get_success_url(self) -> str:
@@ -707,25 +762,6 @@ class SpeakerDetail(SpeakerSessionMixin, SpeakerSocialLinksMixin, SpeakerViewMix
 
     def get_session_speaker(self):
         return self.profile.user
-
-    @context
-    @cached_property
-    def submissions(self, **kwargs):
-        qs = self.request.event.submissions.filter(speakers__in=[self.object])
-        if is_only_reviewer(self.request.user, self.request.event):
-            return limit_for_reviewers(qs, self.request.event, self.request.user)
-        return qs
-
-    @context
-    @cached_property
-    def accepted_submissions(self, **kwargs):
-        qs = self.submissions.filter(state__in=SubmissionStates.accepted_states)
-        return qs
-
-    @context
-    @cached_property
-    def mails(self):
-        return self.object.mails.filter(sent__isnull=False, event=self.request.event).order_by('-sent')
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -774,10 +810,7 @@ class SpeakerDetail(SpeakerSessionMixin, SpeakerSocialLinksMixin, SpeakerViewMix
             if not self.object.email:
                 kwargs.setdefault('initial', {})
                 kwargs['initial']['no_email'] = True
-        kwargs['for_reviewers'] = (
-            not self.request.user.has_perm('base.orga_update_submission', self.request.event)
-            and self.request.user.has_perm('base.list_review', self.request.event)
-        )
+        kwargs['for_reviewers'] = viewer_is_reviewer_only(self.request.user, self.request.event)
         return kwargs
 
 
